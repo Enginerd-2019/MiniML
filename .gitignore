@@ -1,0 +1,13 @@
+# Build output
+dist/
+
+# Dependencies
+node_modules/
+
+# Project guides and proposals (not part of the source)
+Phase1_CoreInterpreter.md
+Phase2_FunctionsAndREPL.md
+Proposal4.md
+
+# Interactive reference page
+data-types-explorer.html
