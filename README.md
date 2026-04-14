@@ -4,7 +4,7 @@ A tiny functional programming language implemented in TypeScript. MiniML uses S-
 
 ## Motivation
 
-This project grew out of a set of standalone TypeScript problems covering cumulative sums, linear search, Peano naturals, sequence generation, expression trees, environment-based evaluation, higher-order functions, and tree traversal. Each problem teaches an isolated concept, but real software rarely uses concepts in isolation.
+This project grew out of a set of standalone TypeScript problems covering cumulative sums, linear search, Peano naturals, sequence generation, expression trees, environment-based evaluation, higher-order functions, and tree traversal. The problems were part of a set for a programming languages class. Each problem teaches an isolated concept, but real software rarely uses concepts in isolation.
 
 A language interpreter is one of the few projects where all of these ideas have a natural home:
 

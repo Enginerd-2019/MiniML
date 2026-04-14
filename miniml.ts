@@ -140,13 +140,55 @@ class Let extends Expr{
     }
 }
 
+// Functions (Phase 2)
+// Lambda: (lambda (param) body) -- a single-parameter function definition.
+// At eval time, produces a closure capturing the current environment.
+class Lambda extends Expr{
+    readonly param: string;
+    readonly body: Expr;
+    constructor(param: string, body: Expr){
+        super();
+        this.param = param;
+        this.body = body;
+    }
+}
+
+// Application: (fn arg) -- apply a function to an argument.
+// The parser left-associates multiple args: (f a b) becomes App(App(f, a), b).
+class App extends Expr{
+    readonly fn: Expr;
+    readonly arg: Expr;
+    constructor(fn: Expr, arg: Expr){
+        super();
+        this.fn = fn;
+        this.arg = arg;
+    }
+}
+
+// Define: (define name expr) -- top-level binding for REPL and files.
+// Unlike Let, has no body -- permanently extends the environment.
+class Define extends Expr{
+    readonly name: string;
+    readonly binding: Expr
+    constructor(name: string, binding: Expr){
+        super();
+        this.name = name;
+        this.binding = binding;
+    }
+}
+
 // ============================================================
 // Section 3: MiniML Value and Environment Types
 // ============================================================
 
-type Value = 
-    | {tag: "num"; value: number}
-    | {tag: "bool"; value: boolean};
+// Tagged union for all runtime values.
+// Phase 1: num, bool. Phase 2 adds: closure, builtin, list.
+type Value =
+    | {tag: "num"; value: number}              // integer result
+    | {tag: "bool"; value: boolean}            // comparison result or if condition
+    | { tag: "closure"; param: string; body: Expr; env: Env }  // lambda + captured environment
+    | { tag: "builtin"; name: string; arity: number; args: Value[]; fn: (args: Value[]) => Value }  // TypeScript function with auto-currying
+    | { tag: "list"; items: Value[] };         // list produced by builtins (range, map, etc.)
 
 type Env = [string, Value][];
 
@@ -353,18 +395,28 @@ function tokenize(source: string): Token[]{
 
 // Top-level entry point: tokenizes the source and parses exactly one expression.
 // Verifies all tokens were consumed — trailing tokens indicate malformed input.
-function parse(source: string): Expr{
-    const tokens = tokenize(source);
-    if(tokens.length === 0){
-        throw new Error("Parse error: empty input");
-    }
+function parse(source: string): Expr {
+  const tokens = tokenize(source);
+  if (tokens.length === 0) {
+    throw new Error("Parse error: empty input");
+  }
+  const [expr, pos] = parseExpr(tokens, 0);
+  if (pos !== tokens.length) {
+    throw new Error(`Parse error: unexpected token at position ${pos}`);
+  }
+  return expr;
+}
 
-    const [expr, pos] = parseExpr(tokens, 0);
-    if(pos !== tokens.length){
-        throw new Error(`Parse error: unexpected token at position ${pos}`);
-    }
-
-    return expr;
+function parseMultiple(source: string): Expr[] {
+  const tokens = tokenize(source);
+  const exprs: Expr[] = [];
+  let pos = 0;
+  while (pos < tokens.length) {
+    const [expr, nextPos] = parseExpr(tokens, pos);
+    exprs.push(expr);
+    pos = nextPos;
+  }
+  return exprs;
 }
 
 // Recursive-descent parser: consumes tokens starting at pos, returns [AST node, next position].
@@ -464,8 +516,71 @@ function parseExpr(tokens: Token[], pos: number): [Expr, number]{
             return [new Let(name, binding, body), pos3 + 1];
         }
 
-        // Phase 2 will add: lambda, function application
-        throw new Error(`Parse error: unknown form '${head.type === "symbol" ? head.value : head.type}' at position ${pos}`);
+        // Lambda: (lambda (param) body)
+        // Parses a single-parameter function definition.
+        // The parameter is wrapped in parens: (lambda (x) ...) not (lambda x ...).
+        // Multi-argument functions use nesting: (lambda (x) (lambda (y) ...))
+        if(head.type === "symbol" && head.value === "lambda"){
+            pos++; // consume 'lambda'
+            if(pos >= tokens.length || tokens[pos].type !== "lparen"){
+                throw new Error(`Parse error: expected '(' after 'lambda' at position ${pos}`);
+            }
+            pos++; // consume '(' before parameter name
+            if(pos >= tokens.length || tokens[pos].type !== "symbol"){
+                throw new Error(`Parse error: expected paramater name at position ${pos}`);
+            }
+            const param = (tokens[pos] as {type: "symbol"; value: string}).value;
+            pos++; // consume parameter name (any valid symbol, not just single chars)
+            if(pos >= tokens.length || tokens[pos].type !== "rparen"){
+                throw new Error(`Parse error: expected ')' after parameter at position ${pos}`);
+            }
+            pos++; // consume ')' after parameter name
+            const [body, pos2] = parseExpr(tokens, pos); // parse the function body
+            if (pos2 >= tokens.length || tokens[pos2].type !== "rparen") {
+              throw new Error(`Parse error: expected ')' at position ${pos2}`);
+            }
+            return [new Lambda(param, body), pos2 + 1]; // +1 consumes outer ')'
+        }
+
+        // Define: (define name expr)
+        // Top-level binding for files and REPL. Unlike let, has no body --
+        // permanently extends the environment. The REPL handles this via evalDefine.
+        if (head.type === "symbol" && head.value === "define") {
+          pos++; // consume 'define'
+          if (pos >= tokens.length || tokens[pos].type !== "symbol") {
+            throw new Error(`Parse error: expected variable name after 'define' at position ${pos}`);
+          }
+          const name = (tokens[pos] as { type: "symbol"; value: string }).value;
+          pos++; // consume variable name
+          const [binding, pos2] = parseExpr(tokens, pos); // parse the value expression
+          if (pos2 >= tokens.length || tokens[pos2].type !== "rparen") {
+            throw new Error(`Parse error: expected ')' at position ${pos2}`);
+          }
+          return [new Define(name, binding), pos2 + 1];
+        }
+
+        // Function application: (fn arg1 arg2 ...)
+        // Fallback -- must come AFTER all special-form checks.
+        // Any parenthesized form whose head is not a recognized keyword lands here.
+        // Left-associates multiple arguments for currying: (f a b) becomes App(App(f, a), b).
+        {
+            const [fn, pos2] = parseExpr(tokens, pos); // parse the function expression
+            let currentFn = fn;
+            let currentPos = pos2;
+
+            // Parse arguments one at a time, wrapping each in an App node
+            while (currentPos < tokens.length && tokens[currentPos].type !== "rparen") {
+                const [arg, nextPos] = parseExpr(tokens, currentPos);
+                currentFn = new App(currentFn, arg); // left-associate: previous result becomes the function
+                currentPos = nextPos;
+            }
+
+            if (currentPos >= tokens.length || tokens[currentPos].type !== "rparen") {
+                throw new Error(`Parse error: expected ')' at position ${currentPos}`);
+            }
+            return [currentFn, currentPos + 1];
+        }
+
 
     }
 
@@ -550,6 +665,29 @@ function evaluateExpr(expr: Expr, env: Env): Value{
       return evaluateExpr(expr.body, newEnv);                 // step 3: body sees the new binding
     }
 
+    // Lambda -- does NOT evaluate the body. Packages the parameter name,
+    // unevaluated body, and CURRENT environment into a closure value.
+    // When applied later, the body runs in the captured env, not the caller's.
+    if (expr instanceof Lambda) {
+      return { tag: "closure", param: expr.param, body: expr.body, env: env };
+    }
+
+    // Application -- evaluate both sides (eager evaluation), then delegate to apply.
+    // apply handles both closures (extend captured env) and builtins (collect args).
+    if (expr instanceof App) {
+      const fn = evaluateExpr(expr.fn, env);   // evaluate the function expression
+      const arg = evaluateExpr(expr.arg, env); // evaluate the argument expression
+      return apply(fn, arg);                   // dispatch to closure or builtin logic
+    }
+
+    // Evaluates a define form and returns the extended environment.
+    // Unlike let (which scopes to a body), define permanently adds the binding.
+    // Called by the REPL and file loader, not by evaluateExpr directly.
+    function evalDefine(expr: Define, env: Env): Env {
+      const val = evaluateExpr(expr.binding, env); // evaluate the value
+      return [[expr.name, val], ...env];           // prepend the new binding
+    }
+
     throw new Error("Runtime error: unknown expression type");
 }   
 
@@ -568,7 +706,7 @@ function printValue(v: Value): string {
 // Catches errors so one failing test doesn't prevent the rest from running.
 function run(source: string): void {
   try {
-    const expr = parse(source);            // tokenize + parse
+    const expr = parseMultiple(source);            // tokenize + parse
     const result = evaluateExpr(expr, []);     // evaluate with empty environment
     console.log(`${source}  =>  ${printValue(result)}`);
   } catch (e: any) {
