@@ -2,6 +2,9 @@
 // MiniML — Core Interpreter
 // ============================================================
 
+import * as fs from "fs";
+import * as readline from "readline";
+
 // ============================================================
 // Section 1: Problem-Set Type Definitions
 // ============================================================
@@ -328,8 +331,8 @@ function tokenize(source: string): Token[]{
         if(ch === ";"){
             while(pos < source.length && source[pos] !== "\n"){
                 pos++;
-                continue;
             }
+            continue;
         }
 
         if(ch === "("){
@@ -407,6 +410,9 @@ function parse(source: string): Expr {
   return expr;
 }
 
+// Parses a source string that may contain multiple top-level expressions.
+// Used by the file loader, where a .mml file has several defines followed by expressions.
+// Calls parseExpr repeatedly until all tokens are consumed.
 function parseMultiple(source: string): Expr[] {
   const tokens = tokenize(source);
   const exprs: Expr[] = [];
@@ -543,8 +549,9 @@ function parseExpr(tokens: Token[], pos: number): [Expr, number]{
         }
 
         // Define: (define name expr)
-        // Top-level binding for files and REPL. Unlike let, has no body --
-        // permanently extends the environment. The REPL handles this via evalDefine.
+        // Top-level binding for use in files and the REPL.
+        // Unlike let, define has no body -- it modifies the environment permanently.
+        // The REPL and file loader handle define specially via evalDefine.
         if (head.type === "symbol" && head.value === "define") {
           pos++; // consume 'define'
           if (pos >= tokens.length || tokens[pos].type !== "symbol") {
@@ -680,50 +687,403 @@ function evaluateExpr(expr: Expr, env: Env): Value{
       return apply(fn, arg);                   // dispatch to closure or builtin logic
     }
 
-    // Evaluates a define form and returns the extended environment.
-    // Unlike let (which scopes to a body), define permanently adds the binding.
-    // Called by the REPL and file loader, not by evaluateExpr directly.
-    function evalDefine(expr: Define, env: Env): Env {
-      const val = evaluateExpr(expr.binding, env); // evaluate the value
-      return [[expr.name, val], ...env];           // prepend the new binding
-    }
-
     throw new Error("Runtime error: unknown expression type");
 }   
 
-// ============================================================
-// Section 8: Main Harness (Phase 1 test driver)
-// ============================================================
 
-// Converts a Value to a human-readable string (numbers as digits, booleans as #t/#f)
-function printValue(v: Value): string {
-  if (v.tag === "num") return String(v.value);
-  if (v.tag === "bool") return v.value ? "#t" : "#f";
-  return "<unknown>";
+// Evaluates a define form and returns the extended environment.
+// Unlike let (which scopes to a body), define permanently adds the binding.
+// Called by the REPL and file loader, not by evaluateExpr directly.
+function evalDefine(expr: Define, env: Env): Env {
+  const val = evaluateExpr(expr.binding, env); // evaluate the value
+  return [[expr.name, val], ...env];           // prepend the new binding
 }
 
-// Runs the full pipeline: source → tokens → AST → value → printed output.
-// Catches errors so one failing test doesn't prevent the rest from running.
-function run(source: string): void {
-  try {
-    const expr = parseMultiple(source);            // tokenize + parse
-    const result = evaluateExpr(expr, []);     // evaluate with empty environment
-    console.log(`${source}  =>  ${printValue(result)}`);
-  } catch (e: any) {
-    console.log(`${source}  =>  ERROR: ${e.message}`);
+// ============================================================
+// Section 8: Apply Helper
+// ============================================================
+
+// Central dispatch for all function calls in MiniML.
+// Handles two kinds of callable values: closures and builtins.
+function apply(fn: Value, arg: Value): Value {
+  // Closure: extend the CAPTURED environment (not the caller's) with the argument,
+  // then evaluate the body. This is lexical scoping in three lines.
+  // Uses fn.env (from definition time), not the current env (from call time).
+  if (fn.tag === "closure") {
+    const newEnv: Env = [[fn.param, arg], ...fn.env];
+    return evaluateExpr(fn.body, newEnv);
+  }
+  // Builtin: collect the argument into a new args array (never mutate the original).
+  // If we have enough arguments, call the TypeScript function.
+  // If not, return a new builtin with the argument accumulated (partial application).
+  if (fn.tag === "builtin") {
+    const newArgs = [...fn.args, arg];        // new array, not mutation
+    if (newArgs.length === fn.arity) {
+      return fn.fn(newArgs);                  // arity met -- call the underlying function
+    }
+    // Partial application: return a new builtin that remembers this argument
+    return { tag: "builtin", name: fn.name, arity: fn.arity, args: newArgs, fn: fn.fn };
+  }
+  throw new Error(`Runtime error: cannot apply value of type '${fn.tag}'`);
+}
+
+// ============================================================
+// Section 9: Pretty Printer
+// ============================================================
+
+// Converts any Value to a human-readable string for REPL output.
+// Each tag has its own representation:
+//   num     -> digits (e.g. "42")
+//   bool    -> #t or #f (Scheme convention)
+//   closure -> <closure> (internals not shown)
+//   builtin -> <builtin:name> or <builtin:name[collected/total]> if partially applied
+//   list    -> parenthesized elements (e.g. "(1 2 3)")
+function printValue(v: Value): string {
+  switch (v.tag) {
+    case "num":
+      return String(v.value);
+    case "bool":
+      return v.value ? "#t" : "#f";
+    case "closure":
+      return "<closure>";
+    case "builtin":
+      // Show partial application progress: <builtin:range[1/3]> means 1 of 3 args collected
+      if (v.args.length > 0) {
+        return `<builtin:${v.name}[${v.args.length}/${v.arity}]>`;
+      }
+      return `<builtin:${v.name}>`;
+    case "list":
+      // Recursively print each element, join with spaces, wrap in parens
+      return "(" + v.items.map(printValue).join(" ") + ")";
   }
 }
 
-// --- Phase 1 verification tests ---
-// Each exercises a different combination of language features:
-run("42");                                    // => 42        literal
-run("(+ 1 2)");                               // => 3         arithmetic
-run("(+ 1 (* 2 3))");                         // => 7         nested arithmetic
-run("(- 10 3)");                              // => 7         subtraction
-run("(< 3 5)");                               // => #t        comparison (true)
-run("(> 3 5)");                               // => #f        comparison (false)
-run("(= 3 3)");                               // => #t        equality
-run("(if (< 3 5) 1 0)");                      // => 1         conditional (then branch)
-run("(let x 10 (+ x 5))");                    // => 15        let + var lookup
-run("(let x 10 (if (< x 5) 1 2))");           // => 2         let + if (else branch)
-run("(let a 3 (let b 4 (+ a b)))");           // => 7         nested lets
+// ============================================================
+// Section 10: Standard Library (Built-ins)
+// ============================================================
+
+// Creates a builtin Value with an empty args array.
+// The apply helper handles currying: each application adds one arg until arity is met.
+function makeBuiltin(name: string, arity: number, fn: (args: Value[]) => Value): Value {
+  return { tag: "builtin", name, arity, args: [], fn };
+}
+
+
+// Constructs the initial environment with all built-in functions.
+// Each builtin unwraps Value objects, calls the underlying TypeScript helper,
+// and wraps the result back in a Value. This is the bridge between MiniML and TypeScript.
+function buildStdlib(): Env{
+    const stdlib: Env = []
+    
+    // cumsum -- Problem 1
+    // (cumsum list) -> list
+    // Wraps cumulative_sum. Takes a list of numbers, returns a list of partial sums.
+    const cumsumFn = (args: Value[]): Value => {
+        if (args[0].tag !== "list") throw new Error("cumsum: expected a list");
+
+        const nums = args[0].items.map(v => {
+          if (v.tag !== "num") throw new Error("cumsum: list must contain numbers");
+          return v.value;
+        });
+
+        const result = cumulative_sum(nums);
+        return { tag: "list", items: result.map(n => ({ tag: "num" as const, value: n })) };
+    };
+    stdlib.push(["cumsum", makeBuiltin("cumsum", 1, cumsumFn)]);
+  
+    // sum — derived from Problem 1
+    // (sum list) -> num
+    // Returns the last element of cumulative_sum, which is the total sum.
+    const sumFn = (args: Value[]): Value => {
+        if (args[0].tag !== "list") throw new Error("sum: expected a list");
+
+        const nums = args[0].items.map(v => {
+          if (v.tag !== "num") throw new Error("sum: list must contain numbers");
+          return v.value;
+        });
+
+        const sums = cumulative_sum(nums);
+        if (sums.length === 0) return { tag: "num", value: 0 };
+        return { tag: "num", value: sums[sums.length - 1] };
+    };
+    stdlib.push(["sum", makeBuiltin("sum", 1, sumFn)]);
+
+    // find — Problem 2
+    // (find list n) -> num | -1
+    // Wraps search. Returns the index of n in the list, or -1 if not found.
+    const findFn = (args: Value[]): Value => {
+        if (args[0].tag !== "list") throw new Error("find: expected a list as first argument");
+        if (args[1].tag !== "num") throw new Error("find: expected a number as second argument");
+  
+        const nums = args[0].items.map(v => {
+          if (v.tag !== "num") throw new Error("find: list must contain numbers");
+          return v.value;
+        });
+  
+        const result = search(nums, args[1].value);
+        return { tag: "num", value: result === undefined ? -1 : result };
+    };
+    stdlib.push(["find", makeBuiltin("find", 2, findFn)]);
+
+    // range — Problem 4
+    // (range spacing low high) -> list
+    // Wraps sequence. Generates an arithmetic progression.
+    const rangeFn = (args: Value[]): Value => {
+        if (args[0].tag !== "num" || args[1].tag !== "num" || args[2].tag !== "num") {
+          throw new Error("range: expected three numbers");
+        }
+
+        const result = sequence(args[1].value, args[2].value, args[0].value);
+        return { tag: "list", items: result.map(n => ({ tag: "num" as const, value: n })) };
+    };
+    stdlib.push(["range", makeBuiltin("range", 3, rangeFn)]);
+
+    // filtermap — Problem 8
+    // (filtermap pred mapfn list) -> list
+    // Takes two MiniML closures and a list. For each element, if pred returns true,
+    // apply mapfn and include the result. This is where the host-language filtermap<T,U>
+    // is exercised with T = U = Value.
+    const filtermapFn = (args: Value[]): Value =>{
+        const pred = args[0];
+        const mapfn = args[1];
+
+        if(args[2].tag !== "list") throw new Error("filtermap: expected a list as third argument");
+        const items = args[2].items;
+
+        const predFn = (v: Value): boolean => {
+            const r = apply(pred, v);
+            if (r.tag !== "bool") throw new Error("filtermap: predicate must return a boolean");
+            return r.value;
+        };
+
+        const mapFn = (v: Value): Value => apply(mapfn, v);
+
+        const result = filtermap(predFn, mapFn, items);
+        return {tag: "list", items: result};
+    };
+    stdlib.push(["filtermap", makeBuiltin("filtermap", 3, filtermapFn)]);
+
+
+    // nat->int — Problem 3
+    // (nat->int nat) -> num
+    const natToIntFn = (args: Value[]): Value => {
+        if (args[0].tag !== "num") throw new Error("nat->int: expected a number (Peano representation)");
+        
+        const nat = from_int(args[0].value);
+        return { tag: "num", value: to_int(nat) };
+    };
+    stdlib.push(["nat->int", makeBuiltin("nat->int", 1, natToIntFn)]);
+
+    // int->nat — Problem 3
+    // (int->nat num) -> num
+    // Since MiniML has no native Nat type, this round-trips through Peano and back.
+    // The pedagogical point is that the conversion functions exist and work.
+    const intToNatFn = (args: Value[]): Value => {
+        if (args[0].tag !== "num") throw new Error("int->nat: expected a number");
+
+        const nat = from_int(args[0].value);
+        return { tag: "num", value: to_int(nat) };
+    };
+    stdlib.push(["int->nat", makeBuiltin("int->nat", 1, intToNatFn)]);
+
+    // nat+ — Problem 3
+    // (nat+ a b) -> num
+    // Adds two numbers using Peano addition: converts both to Nat, adds, converts back.
+    const natPlusFn = (args: Value[]): Value => {
+        if (args[0].tag !== "num" || args[1].tag !== "num") {
+          throw new Error("nat+: expected two numbers");
+        }
+
+        const a = from_int(args[0].value);
+        const b = from_int(args[1].value);
+        return { tag: "num", value: to_int(add(a, b)) };
+    };
+    stdlib.push(["nat+", makeBuiltin("nat+", 2, natPlusFn)]);
+
+    // depth — Problem 10
+    // (depth expr-as-value) -> num
+    // Since MiniML values are not AST nodes, this builtin takes a list
+    // (as a binary-tree-like structure) and computes its nesting depth.
+    const depthFn = (args: Value[]): Value => {
+        // Convert a nested list structure to a Tree and compute depth
+        function valueToTree(v: Value): Tree {
+            if (v.tag === "list" && v.items.length === 2) {
+                return new TNode(valueToTree(v.items[0]), valueToTree(v.items[1]));
+            } else if (v.tag === "list" && v.items.length === 0) {
+                return undefined;
+            } else {
+                return new Tleaf();
+            }
+        }
+
+        return { tag: "num", value: maxdepth(valueToTree(args[0])) };
+    };
+    stdlib.push(["depth", makeBuiltin("depth", 1, depthFn)]);
+
+    // map — convenience built-in (uses filtermap with always-true filter)
+    // (map fn list) -> list
+    const mapFn = (args: Value[]): Value => {
+        const mapfn = args[0];
+        if (args[1].tag !== "list") throw new Error("map: expected a list as second argument");
+        const items = args[1].items;
+
+        const alwaysTrue = (_: Value): boolean => true;
+        const applyMap = (v: Value): Value => apply(mapfn, v);
+
+        const result = filtermap(alwaysTrue, applyMap, items);
+        return { tag: "list", items: result };
+    };
+    stdlib.push(["map", makeBuiltin("map", 2, mapFn)]);
+
+    // filter — convenience built-in (uses filtermap with identity map)
+    // (filter pred list) -> list
+    const filterFn = (args: Value[]): Value => {
+        const pred = args[0];
+        if (args[1].tag !== "list") throw new Error("filter: expected a list as second argument");
+        const items = args[1].items;
+
+        const predFn = (v: Value): boolean => {
+            const r = apply(pred, v);
+            if (r.tag !== "bool") throw new Error("filter: predicate must return a boolean");
+            return r.value;
+        };
+
+        const identity = (v: Value): Value => v;
+
+        const result = filtermap(predFn, identity, items);
+        return { tag: "list", items: result };
+    };
+    stdlib.push(["filter", makeBuiltin("filter", 2, filterFn)]);
+
+    // length — returns the length of a list
+    // (length list) -> num
+    const lengthFn = (args: Value[]): Value => {
+        if (args[0].tag !== "list") throw new Error("length: expected a list");
+        return { tag: "num", value: args[0].items.length };
+    };
+    stdlib.push(["length", makeBuiltin("length", 1, lengthFn)]);
+
+    // true and false constants
+    stdlib.push(["true", { tag: "bool", value: true }]);
+    stdlib.push(["false", { tag: "bool", value: false }]);
+
+    return stdlib;
+
+}
+
+// ============================================================
+// Section 11: REPL and File Loader 
+// ============================================================
+// Reads a .mml file, parses all expressions, and evaluates them in order.
+// Define forms extend the environment; other expressions are evaluated and printed.
+// Returns the updated environment so later code can see the definitions.
+// Errors in individual expressions are caught and printed without aborting the file.
+function loadFile(path: string, env: Env): Env {
+    let source: string;
+    try {
+        source = fs.readFileSync(path, "utf-8");
+    } catch (e: any) {
+        console.log(`Error: could not read file '${path}': ${e.message}`);
+        return env; // file unreadable -- return env unchanged
+    }
+
+    const exprs = parseMultiple(source); // parse all top-level expressions
+    let currentEnv = env;
+
+    for (const expr of exprs) {
+      try {
+        if (expr instanceof Define) {
+            currentEnv = evalDefine(expr, currentEnv); // extend env with the new binding
+            console.log(`defined ${expr.name}`);
+        } else {
+            const result = evaluateExpr(expr, currentEnv); // evaluate and print
+            console.log(printValue(result));
+        }
+      } catch (e: any) {
+            console.log(`Error: ${e.message}`); // catch per-expression, keep going
+      }
+    }
+
+    return currentEnv; // return env with all successful defines accumulated
+}
+
+// Interactive REPL. Reads one expression per line, evaluates it, prints the result.
+// The environment persists across lines via the mutable currentEnv variable,
+// so (define x 5) on one line makes x available on the next.
+// Supports two commands:
+//   :load <file> -- load and execute a .mml file, adding its defines to the env
+//   :quit        -- exit the REPL (empty input also exits)
+function startRepl(env: Env): void {
+    const rl = readline.createInterface({
+        input: process.stdin,
+        output: process.stdout,
+    });
+
+    let currentEnv = env; // mutable -- accumulates define bindings across lines
+
+    console.log("MiniML REPL -- type :quit to exit, :load <file> to load a file");
+
+    const prompt = () => {
+        rl.question("miniml> ", (line: string) => {
+            const trimmed = line.trim();
+
+            // Exit on empty input or :quit
+            if (trimmed === "" || trimmed === ":quit") {
+                rl.close();
+                return;
+            }
+
+            // :load command -- load a file, update the env, then re-prompt
+            if (trimmed.startsWith(":load ")) {
+                const path = trimmed.slice(6).trim();
+                currentEnv = loadFile(path, currentEnv);
+                prompt();
+                return;
+            }
+
+            // Normal expression -- parse, evaluate, print
+            try {
+                const expr = parse(trimmed);
+                if (expr instanceof Define) {
+                    currentEnv = evalDefine(expr, currentEnv); // define updates the persistent env
+                    console.log(`defined ${(expr as Define).name}`);
+                } else {
+                    const result = evaluateExpr(expr, currentEnv);
+                    console.log(printValue(result));
+                }
+            } catch (e: any) {
+                console.log(`Error: ${e.message}`); // errors don't kill the REPL
+            }
+
+            prompt(); // loop back for the next line
+      });
+    };
+
+    prompt();
+}
+
+
+// ============================================================
+// Section 12: Entry Point --- TODO phase2
+// ============================================================
+
+// Entry point: build the standard library, optionally load files from the command line,
+// then start the REPL. Files are loaded in order, and their defines are available
+// in subsequent files and in the REPL session.
+function main(): void {
+    const env = buildStdlib();            // start with all builtins in the env
+    const args = process.argv.slice(2);   // command-line args after "node miniml.js"
+
+    if (args.length > 0) {
+        // Load each file in order, threading the environment through
+        let currentEnv = env;
+        for (const file of args) {
+            currentEnv = loadFile(file, currentEnv);
+        }
+        startRepl(currentEnv); // REPL starts with all file definitions available
+    } else {
+        startRepl(env);        // no files -- REPL starts with just the stdlib
+    }
+}
+
+main();

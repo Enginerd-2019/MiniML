@@ -1,0 +1,15 @@
+; Curried addition
+(define add (lambda (x) (lambda (y) (+ x y))))
+
+; Apply it
+((add 3) 4)
+
+; Make an incrementer
+(define inc (add 1))
+(inc 10)
+
+; Compose two functions
+(define compose (lambda (f) (lambda (g) (lambda (x) (f (g x))))))
+(define double (lambda (x) (* x 2)))
+(define inc5 (add 5))
+((compose inc5 double) 3)

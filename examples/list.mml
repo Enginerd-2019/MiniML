@@ -1,0 +1,16 @@
+; Generate a range and sum it
+(sum (range 1 1 10))
+
+; Cumulative sums
+(cumsum (range 1 1 5))
+
+; Filter and map: squares of numbers less than 5
+(filtermap (lambda (x) (< x 5))
+           (lambda (x) (* x x))
+           (range 1 1 10))
+
+; Map: double everything
+(map (lambda (x) (* x 2)) (range 1 1 5))
+
+; Filter: keep only even-ish (less than 4)
+(filter (lambda (x) (< x 4)) (range 1 1 10))

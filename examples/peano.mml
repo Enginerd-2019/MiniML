@@ -1,0 +1,6 @@
+; Peano addition via built-in
+(nat+ 3 4)
+
+; Round-trip through Peano representation
+(nat->int 5)
+(int->nat 5)

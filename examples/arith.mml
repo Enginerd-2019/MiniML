@@ -1,0 +1,4 @@
+; Basic arithmetic and let bindings
+(+ 1 (* 2 3))
+(let x 10 (+ x 5))
+(let a 3 (let b 4 (+ (* a a) (* b b))))
